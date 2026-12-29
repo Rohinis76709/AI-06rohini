@@ -147,7 +147,7 @@ Verify: `curl http://localhost:8000/health` → `{"status":"ok","demo_mode":true
 ### 5. Run the frontend
 
 ```bash
-streamlit run frontend/app.py
+python -m streamlit run frontend/app.py
 ```
 
 Open http://localhost:8501, enter a student ID, and start chatting.

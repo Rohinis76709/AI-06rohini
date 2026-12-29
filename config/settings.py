@@ -24,7 +24,7 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Annotated, Any
 
-from pydantic import Field, field_validator
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 # Shared by every nested settings model. pydantic-settings does not propagate
@@ -63,15 +63,22 @@ class LLMSettings(BaseSettings):
     """LLM provider selection. Provider is ``openai`` or ``gemini``."""
 
     model_config = SettingsConfigDict(
-        env_prefix="LLM_", extra="ignore", env_file=_ENV_FILE
+        env_prefix="LLM_",
+        extra="ignore",
+        env_file=_ENV_FILE,
+        populate_by_name=True,
     )
 
-    provider: str = "openai"
+    provider: str = "gemini"
     openai_api_key: str = ""
     openai_model: str = "gpt-4o-mini"
     openai_temperature: float = 0.4
-    gemini_api_key: str = ""
-    gemini_model: str = "gemini-1.5-flash"
+    # The project-specific name wins; GEMINI_API_KEY is the conventional fallback.
+    gemini_api_key: str = Field(
+        default="",
+        validation_alias=AliasChoices("LLM_GEMINI_API_KEY", "GEMINI_API_KEY"),
+    )
+    gemini_model: str = "gemini-3.5-flash-lite"
     gemini_temperature: float = 0.4
     timeout_seconds: float = 60.0
     max_retries: int = 2

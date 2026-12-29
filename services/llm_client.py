@@ -46,6 +46,22 @@ T = TypeVar("T", bound=BaseModel)
 _REAL_PROVIDERS = ("openai", "gemini")
 
 
+def _content_to_text(content: Any) -> str:
+    """Flatten message content to text.
+
+    Providers may return a plain string or a list of parts (Gemini 3.x does so
+    when a reply spans several parts); non-text parts are dropped.
+    """
+    if isinstance(content, list):
+        return "".join(
+            part if isinstance(part, str) else str(part.get("text") or "")
+            for part in content
+            if isinstance(part, str)
+            or (isinstance(part, dict) and part.get("type", "text") == "text")
+        )
+    return str(content or "")
+
+
 class LLMClient:
     """Async wrapper around a langchain chat model with JSON validation."""
 
@@ -53,7 +69,7 @@ class LLMClient:
 
     def __init__(self, settings: LLMSettings) -> None:
         self._settings = settings
-        provider = (settings.provider or "openai").strip().lower()
+        provider = (settings.provider or "gemini").strip().lower()
         if provider not in _REAL_PROVIDERS:
             raise ProviderConfigurationError(
                 f"Unsupported LLM_PROVIDER={provider!r}; expected one of "
@@ -127,10 +143,10 @@ class LLMClient:
                 if "timed out" in str(exc).lower() or "timeout" in str(exc).lower():
                     raise LLMTimeoutError(f"LLM call timed out: {exc}") from exc
                 raise LLMError(f"LLM call failed: {exc}") from exc
-            content = getattr(response, "content", None)
-            if not content:
+            text = _content_to_text(getattr(response, "content", None))
+            if not text:
                 raise LLMError("LLM returned an empty response")
-            return str(content)
+            return text
 
         return await async_retry(_call, attempts=attempts, label="llm.generate")
 
@@ -174,7 +190,7 @@ def build_llm_client(settings: LLMSettings) -> LLMClient:
     The ``demo`` provider short-circuits to a deterministic, offline client so
     the entire application can be exercised without any external API key.
     """
-    provider = (settings.provider or "openai").strip().lower()
+    provider = (settings.provider or "gemini").strip().lower()
     if provider == "demo":
         from services.llm_demo import DemoLLMClient
 

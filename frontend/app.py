@@ -7,7 +7,7 @@ Pages
 * **Dashboard** — progress charts, weak concepts, memory and recommendations.
 * **Documents** — upload PDF/TXT/MD notes and search them during lessons (RAG).
 
-Run with ``streamlit run frontend/app.py`` from the project root.
+Run with ``python -m streamlit run frontend/app.py`` from the project root.
 """
 
 from __future__ import annotations
