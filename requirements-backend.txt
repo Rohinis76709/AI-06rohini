@@ -19,6 +19,7 @@ pydantic>=2.7,<3.0
 pydantic-settings>=2.3,<3.0
 PyYAML>=6.0,<7.0
 chromadb>=0.5.20,<2.0
+tokenizers>=0.21,<1.0  # 1.0 removed methods ChromaDB's embedding model calls
 tiktoken>=0.7,<1.0
 PyMuPDF>=1.24,<2.0
 sqlalchemy>=2.0,<3.0
