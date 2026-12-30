@@ -57,6 +57,7 @@ class ChromaOnnxProvider:
     """Embeddings via ChromaDB's bundled ONNX MiniLM runtime."""
 
     name = "chromadb-onnx"
+    _BATCH_SIZE = 2
 
     def __init__(self) -> None:
         try:
@@ -70,7 +71,12 @@ class ChromaOnnxProvider:
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
-        return [list(map(float, vec)) for vec in self._fn(texts)]
+        # Small batches keep peak memory within a 512 MB host.
+        return [
+            list(map(float, vec))
+            for start in range(0, len(texts), self._BATCH_SIZE)
+            for vec in self._fn(texts[start : start + self._BATCH_SIZE])
+        ]
 
 
 def get_embedding_provider(settings: VectorStoreSettings) -> EmbeddingProvider:

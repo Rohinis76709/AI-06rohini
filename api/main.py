@@ -10,11 +10,12 @@ from __future__ import annotations
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from api.exception_handlers import register_exception_handlers
-from api.routers import chat, dashboard, documents, health, quizzes, students
+from api.routers import auth, chat, dashboard, documents, health, quizzes, students
+from api.security import ensure_safe_to_serve, require_access
 from config.settings import get_settings
 from services.container import get_container
 
@@ -35,6 +36,7 @@ async def lifespan(app: FastAPI):
 def create_app() -> FastAPI:
     """Build and configure the FastAPI application."""
     settings = get_settings()
+    ensure_safe_to_serve(settings.app)
 
     app = FastAPI(
         title=settings.app.name,
@@ -58,13 +60,10 @@ def create_app() -> FastAPI:
     # Map the EduAgentError tree to HTTP responses.
     register_exception_handlers(app)
 
-    # Routers.
+    # Routers. Only the health probe is reachable without the access password.
     app.include_router(health.router)
-    app.include_router(chat.router)
-    app.include_router(students.router)
-    app.include_router(quizzes.router)
-    app.include_router(documents.router)
-    app.include_router(dashboard.router)
+    for module in (auth, chat, students, quizzes, documents, dashboard):
+        app.include_router(module.router, dependencies=[Depends(require_access)])
 
     return app
 

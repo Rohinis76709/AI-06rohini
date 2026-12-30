@@ -45,6 +45,9 @@ logger = logging.getLogger(__name__)
 
 GRAPHITE = "#18181B"
 HEALTH_TIMEOUT_SECONDS = 4.0
+# Hosted backends on free plans sleep when idle and take a while to wake.
+REMOTE_HEALTH_TIMEOUT_SECONDS = 20.0
+REMOTE_WAKE_SECONDS = 120.0
 # Streamlit Community Cloud checks repositories out under this folder.
 ON_STREAMLIT_CLOUD = PROJECT_ROOT.as_posix().startswith("/mount/src")
 SECTIONS = {
@@ -68,6 +71,10 @@ def _api_base_url() -> str:
     # On Windows "localhost" tries IPv6 first, which adds about two seconds to
     # every new connection because the API listens on IPv4 only.
     return get_settings().frontend.api_base_url.replace("//localhost", "//127.0.0.1")
+
+
+def _is_local_api() -> bool:
+    return "//127.0.0.1" in _api_base_url()
 
 
 def get_client() -> EduAgentClient:
@@ -154,13 +161,29 @@ def _now() -> str:
 def check_backend() -> dict | None:
     """Return the health payload, or ``None`` when the API is offline."""
     if "health_client" not in st.session_state:
-        st.session_state.health_client = EduAgentClient(
-            base_url=_api_base_url(), timeout=HEALTH_TIMEOUT_SECONDS
-        )
+        timeout = HEALTH_TIMEOUT_SECONDS if _is_local_api() else REMOTE_HEALTH_TIMEOUT_SECONDS
+        st.session_state.health_client = EduAgentClient(base_url=_api_base_url(), timeout=timeout)
+
+    health = _probe_backend()
+    if health is not None or _is_local_api() or st.session_state.get("wake_tried"):
+        return health
+    # First contact with a hosted backend: give it time to wake, once.
+    st.session_state["wake_tried"] = True
+    deadline = time.monotonic() + REMOTE_WAKE_SECONDS
+    with st.spinner("Waking up the tutor. This can take a minute or two."):
+        while health is None and time.monotonic() < deadline:
+            time.sleep(3)
+            health = _probe_backend()
+    return health
+
+
+def _probe_backend() -> dict | None:
     try:
-        return st.session_state.health_client.health()
+        health = st.session_state.health_client.health()
     except EduAgentClientError:
         return None
+    # A host may answer with its own loading page while the backend starts.
+    return health if health.get("status") == "ok" else None
 
 
 def mode_label(health: dict | None) -> str:
@@ -208,6 +231,9 @@ def friendly_error(exc: Exception, *, with_quiz: bool = False) -> tuple[str, str
             "Can't reach the backend",
             f"{offline_guidance()} Then try again.",
         )
+    status = re.match(r"API error (\d+)", text)
+    if status and status.group(1) == "401":
+        return "Your access has expired", "Reload the page and enter the password again."
     if "api_key" in lowered or "api key" in lowered:
         return (
             "The AI provider rejected the API key",
@@ -218,7 +244,6 @@ def friendly_error(exc: Exception, *, with_quiz: bool = False) -> tuple[str, str
             "The AI provider's usage limit was reached",
             "Wait a minute and try again, or check the quota on your API key.",
         )
-    status = re.match(r"API error (\d+)", text)
     if status and status.group(1) == "404":
         return "Not found", "Check the ID and try again."
     if status and status.group(1) == "422":
@@ -758,6 +783,29 @@ def scroll_to_top_if_needed(section: str) -> None:
         )
 
 
+def render_sign_in() -> None:
+    """Ask for the backend's shared password and keep it for this session only."""
+    with st.container(key="signin"), st.form("sign_in"):
+        st.header("EduAgent", anchor=False)
+        st.caption("Enter the access password to continue.")
+        password = st.text_input("Password", type="password")
+        submitted = st.form_submit_button("Continue", type="primary")
+        if not (submitted and password.strip()):
+            return
+        client = get_client()
+        client.set_access_password(password)
+        try:
+            client.check_access()
+        except EduAgentClientError as exc:
+            if str(exc).startswith("API error 401"):
+                st.error("That password isn't right. Try again.")
+            else:
+                show_error(exc)
+            return
+    st.session_state["signed_in"] = True
+    st.rerun()
+
+
 def render_offline_notice() -> None:
     st.error(
         f"**The backend is offline**  \n{offline_guidance()} "
@@ -770,6 +818,9 @@ def render_page() -> None:
     st.html(CSS)
     health = check_backend()
     online = health is not None
+    if online and health.get("auth_required") and not st.session_state.get("signed_in"):
+        render_sign_in()
+        return
 
     section = render_sidebar()
     render_header(health)

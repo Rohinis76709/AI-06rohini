@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
 from api.dependencies import get_container_dep
+from api.security import password_required
 from services.container import Container
 
 router = APIRouter(tags=["health"])
@@ -15,6 +16,7 @@ class HealthResponse(BaseModel):
     status: str = "ok"
     version: str = "1.0.0"
     demo_mode: bool = False
+    auth_required: bool = False
 
 
 @router.get("/health", response_model=HealthResponse)
@@ -23,4 +25,5 @@ async def health(container: Container = Depends(get_container_dep)) -> HealthRes
         status="ok",
         version=container.settings.app.version,
         demo_mode=container.settings.llm.provider == "demo",
+        auth_required=password_required(container.settings.app),
     )

@@ -1,0 +1,26 @@
+# =============================================================================
+# EduAgent — API-only dependencies for hosting the backend (see Dockerfile)
+# =============================================================================
+# requirements.txt without the dashboard packages and without
+# sentence-transformers. PyTorch is too large for small hosts; ChromaDB's
+# built-in ONNX version of the same embedding model is used instead.
+# Keep version ranges in step with requirements.txt.
+
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.30,<1.0
+python-multipart>=0.0.9,<1.0
+httpx>=0.27,<1.0
+langchain-core>=0.3,<1.0
+langchain>=0.3,<1.0
+langchain-openai>=0.2,<1.0
+langchain-google-genai>=2.0,<3.0
+langgraph>=0.2.60,<1.0
+pydantic>=2.7,<3.0
+pydantic-settings>=2.3,<3.0
+PyYAML>=6.0,<7.0
+chromadb>=0.5.20,<2.0
+tiktoken>=0.7,<1.0
+PyMuPDF>=1.24,<2.0
+sqlalchemy>=2.0,<3.0
+tenacity>=8.4,<10.0
+numpy>=1.26,<3.0

@@ -8,6 +8,7 @@ errors so the UI can show a friendly message instead of a stack trace.
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -28,6 +29,11 @@ class EduAgentClient:
 
     def close(self) -> None:
         self._client.close()
+
+    def set_access_password(self, password: str) -> None:
+        """Send ``password`` with every later request."""
+        # Percent-encoded, because header values are limited to ASCII.
+        self._client.headers["X-Access-Password"] = quote(password.strip(), safe="")
 
     # ------------------------------------------------------------- helpers --
     def _request(self, method: str, path: str, **kwargs: Any) -> Any:
@@ -55,6 +61,10 @@ class EduAgentClient:
     # -------------------------------------------------------------- health --
     def health(self) -> dict:
         return self._request("GET", "/health") or {}
+
+    def check_access(self) -> None:
+        """Raise unless the API accepts the current access password."""
+        self._request("GET", "/api/v1/auth/check")
 
     # ---------------------------------------------------------------- chat --
     def chat(

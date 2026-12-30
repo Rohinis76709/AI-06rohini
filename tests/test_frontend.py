@@ -11,6 +11,7 @@ import pytest
 from streamlit.testing.v1 import AppTest
 
 import frontend.api_client as api
+from config.settings import get_settings
 from frontend.api_client import EduAgentClientError
 
 QUIZ = {
@@ -204,3 +205,52 @@ def test_offline_guidance_on_streamlit_cloud(app, monkeypatch):
     assert not app.exception
     assert "FRONTEND_API_BASE_URL" in app.error[0].value
     assert "python main.py" not in app.error[0].value
+
+
+def test_password_page_blocks_until_accepted(app, monkeypatch):
+    monkeypatch.setattr(
+        FakeClient, "health", lambda self: {"status": "ok", "auth_required": True}
+    )
+    monkeypatch.setattr(
+        FakeClient,
+        "set_access_password",
+        lambda self, password: setattr(FakeClient, "password", password),
+        raising=False,
+    )
+
+    def check_access(self):
+        if FakeClient.password != "right":
+            raise EduAgentClientError("API error 401 on GET /api/v1/auth/check")
+
+    monkeypatch.setattr(FakeClient, "check_access", check_access, raising=False)
+    monkeypatch.setattr(FakeClient, "password", "", raising=False)
+
+    app.run()
+    assert not app.chat_input
+    assert not app.sidebar.radio
+
+    app.text_input[0].set_value("wrong")
+    _button(app, "Continue").click().run()
+    assert "isn't right" in app.error[0].value
+    assert not app.chat_input
+
+    app.text_input[0].set_value("right")
+    _button(app, "Continue").click().run()
+    _assert_healthy(app)
+    assert app.chat_input
+
+
+def test_remote_backend_loading_page_is_not_online(app, monkeypatch):
+    """A host's HTML loading page must not count as a healthy API."""
+    answers = [{}, {}, {"status": "ok"}]
+    monkeypatch.setenv("FRONTEND_API_BASE_URL", "https://api.example.test")
+    monkeypatch.setattr(FakeClient, "health", lambda self: answers.pop(0))
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    get_settings.cache_clear()
+    try:
+        app.run()
+    finally:
+        get_settings.cache_clear()
+    _assert_healthy(app)
+    assert not answers
+    assert "Online" in _html(app)

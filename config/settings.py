@@ -24,7 +24,7 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Annotated, Any
 
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 # Shared by every nested settings model. pydantic-settings does not propagate
@@ -46,6 +46,9 @@ class AppSettings(BaseSettings):
     host: str = "0.0.0.0"
     port: int = 8000
     debug: bool = True
+    # Shared password for the REST API. Empty leaves the API open, which is only
+    # allowed outside production (see api.security).
+    access_password: SecretStr = SecretStr("")
     allowed_origins: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: ["http://localhost:8501", "http://localhost:8000"]
     )

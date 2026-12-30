@@ -1,0 +1,15 @@
+# Render Blueprint for the EduAgent backend. See "Hosting" in README.md.
+services:
+  - type: web
+    name: eduagent-api
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: LLM_PROVIDER
+        value: gemini
+      # Entered in the Render dashboard; never stored in this repository.
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: APP_ACCESS_PASSWORD
+        sync: false

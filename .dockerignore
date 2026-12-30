@@ -1,0 +1,14 @@
+.git
+.env
+.env.*
+.venv
+venv
+**/__pycache__
+data
+logs
+.streamlit
+frontend
+tests
+docs
+evaluation
+experiments

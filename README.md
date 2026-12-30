@@ -153,6 +153,23 @@ Open http://localhost:8501, enter a student ID, and start chatting.
 
 ---
 
+## ☁️ Hosting
+
+The frontend runs on Streamlit Community Cloud and the backend on any Docker host. `render.yaml` sets it up on [Render](https://render.com/).
+
+1. **Backend:** in Render, choose **New → Blueprint** and select this repository. Enter `GEMINI_API_KEY` and a long, random `APP_ACCESS_PASSWORD` when asked.
+2. **Frontend:** in the Streamlit app's **Settings → Secrets**, add the backend's `https://` address:
+   ```toml
+   FRONTEND_API_BASE_URL = "https://your-backend.onrender.com"
+   ```
+3. Open the Streamlit app and sign in with the access password.
+
+- The password is checked by the backend on every request. Everyone who has it shares the same app: they can open any student ID, and answers can draw on anyone's uploaded notes.
+- Render's free plan sleeps after 15 idle minutes and clears all saved data (progress, quizzes, notes) when it does. Use a paid plan with a disk mounted at `/app/data` to keep data.
+- Locally, leave `APP_ACCESS_PASSWORD` empty and nothing changes.
+
+---
+
 ## 🔌 REST API
 
 | Method | Endpoint | Description |

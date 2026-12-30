@@ -53,6 +53,9 @@ CSS = """
 .st-key-new_chat button { background: var(--ea-chrome-raised); border: 1px solid var(--ea-chrome-edge); color: var(--ea-chrome-text); white-space: nowrap; }
 .st-key-new_chat button:hover, .st-key-new_chat button:active { background: var(--ea-chrome-line); border-color: #52525B; color: #FFF; }
 
+/* Password page */
+.st-key-signin { max-width: 26rem; margin: 18vh auto 0; }
+
 /* Sidebar navigation */
 [data-testid="stSidebar"] { border-right: 1px solid var(--ea-chrome-line); }
 [data-testid="stSidebar"] [data-testid="stCaptionContainer"] { color: var(--ea-chrome-muted); opacity: 1; }
