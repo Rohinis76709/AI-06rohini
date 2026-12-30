@@ -8,15 +8,19 @@ Sections
 * **Progress** — score history, weak concepts, memory and recommendations.
 
 Run with ``python -m streamlit run frontend/app.py`` from the project root.
+On Streamlit Community Cloud, use ``frontend/app.py`` as the main file and set
+``FRONTEND_API_BASE_URL`` in the app's secrets to a backend it can reach.
 """
 
 from __future__ import annotations
 
 import logging
 import re
+import sys
 import time
 from datetime import datetime
 from html import escape
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -24,14 +28,25 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from config.settings import get_settings
-from frontend.api_client import EduAgentClient, EduAgentClientError
-from frontend.styles import CSS
+# A bare ``streamlit run`` (as on Streamlit Cloud) puts only this file's folder
+# on the import path, so add the project root, or its EduAgent subfolder when
+# the project is nested inside the repository.
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+for _path in (PROJECT_ROOT / "EduAgent", PROJECT_ROOT):
+    # Streamlit re-runs this file on every interaction; add each folder once.
+    if _path.is_dir() and str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
+
+from config.settings import get_settings  # noqa: E402
+from frontend.api_client import EduAgentClient, EduAgentClientError  # noqa: E402
+from frontend.styles import CSS  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
 GRAPHITE = "#18181B"
 HEALTH_TIMEOUT_SECONDS = 4.0
+# Streamlit Community Cloud checks repositories out under this folder.
+ON_STREAMLIT_CLOUD = PROJECT_ROOT.as_posix().startswith("/mount/src")
 SECTIONS = {
     "Chat": "Ask questions, get lessons",
     "Documents": "Add notes for the tutor to use",
@@ -164,6 +179,18 @@ def model_name(health: dict | None) -> str:
     return llm.openai_model if mode_label(health) == "OpenAI" else llm.gemini_model
 
 
+def offline_guidance() -> str:
+    if ON_STREAMLIT_CLOUD:
+        return (
+            "This hosted page needs a separately running EduAgent backend. Set "
+            "`FRONTEND_API_BASE_URL` in the app's secrets to that backend's public address."
+        )
+    return (
+        "Start it with `python main.py` from the project folder. The first start can "
+        "take a few minutes."
+    )
+
+
 def friendly_error(exc: Exception, *, with_quiz: bool = False) -> tuple[str, str]:
     """Translate a client error into a ``(title, guidance)`` pair."""
     text = str(exc)
@@ -179,7 +206,7 @@ def friendly_error(exc: Exception, *, with_quiz: bool = False) -> tuple[str, str
     if isinstance(exc.__cause__, httpx.HTTPError):
         return (
             "Can't reach the backend",
-            "Start it with `python main.py` from the project folder, then try again.",
+            f"{offline_guidance()} Then try again.",
         )
     if "api_key" in lowered or "api key" in lowered:
         return (
@@ -733,9 +760,8 @@ def scroll_to_top_if_needed(section: str) -> None:
 
 def render_offline_notice() -> None:
     st.error(
-        "**The backend is offline**  \n"
-        "Start it with `python main.py` from the project folder. The first start can "
-        "take a few minutes. Then select **Refresh status**."
+        f"**The backend is offline**  \n{offline_guidance()} "
+        "Then select **Refresh status**."
     )
 
 

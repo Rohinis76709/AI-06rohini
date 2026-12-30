@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
+from pathlib import Path
+
 import httpx
 import pytest
 from streamlit.testing.v1 import AppTest
@@ -175,3 +179,28 @@ def test_delete_document(app):
     app.sidebar.radio[0].set_value("Documents").run()
     _button(app, "Delete").click().run()
     assert ("delete", "d1") in FakeClient.calls
+
+
+def test_imports_without_project_root_on_path(tmp_path):
+    """Streamlit Cloud runs the script from a path that lacks the project root."""
+    app_file = Path(__file__).parents[1] / "frontend" / "app.py"
+    code = "import runpy, sys; runpy.run_path(sys.argv[1], run_name='imported')"
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", code, str(app_file)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_offline_guidance_on_streamlit_cloud(app, monkeypatch):
+    monkeypatch.setattr(FakeClient, "online", False)
+    real_as_posix = Path.as_posix
+    monkeypatch.setattr(Path, "as_posix", lambda self: "/mount/src" + real_as_posix(self))
+    app.run()
+    assert not app.exception
+    assert "FRONTEND_API_BASE_URL" in app.error[0].value
+    assert "python main.py" not in app.error[0].value
