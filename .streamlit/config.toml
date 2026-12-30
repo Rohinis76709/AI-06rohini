@@ -1,0 +1,33 @@
+# Look and feel for the EduAgent dashboard. Contains no secrets.
+# (.streamlit/secrets.toml, if ever added, must stay out of Git.)
+#
+# Light canvas, dark sidebar. frontend/styles.py styles the top bar and cards
+# with the same values; keep the two files in step.
+
+[theme]
+base = "light"
+# Graphite, so buttons, toggles and radios stay neutral. The green accent is
+# reserved for active navigation, "Online" and focus (see styles.py).
+primaryColor = "#18181B"
+backgroundColor = "#F8FAFC"
+secondaryBackgroundColor = "#F4F4F5"
+textColor = "#18181B"
+borderColor = "#D4D4D8"
+showWidgetBorder = true
+baseRadius = "8px"
+font = "sans-serif"
+
+[theme.sidebar]
+primaryColor = "#10B981"
+backgroundColor = "#111315"
+secondaryBackgroundColor = "#18181B"
+textColor = "#F4F4F5"
+borderColor = "#3F3F46"
+
+[client]
+# Tracebacks go to the terminal, never to the browser.
+showErrorDetails = "none"
+toolbarMode = "minimal"
+
+[browser]
+gatherUsageStats = false

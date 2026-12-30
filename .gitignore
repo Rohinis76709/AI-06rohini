@@ -45,6 +45,7 @@ venv.bak/
 .env
 .env.*
 !.env.example
+.streamlit/secrets.toml
 
 # --- Application data (SQLite, Chroma, uploads, logs) --------------------------
 data/

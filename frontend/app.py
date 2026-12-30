@@ -1,33 +1,63 @@
 """EduAgent — Streamlit dashboard.
 
-Pages
------
+Sections
+--------
 * **Chat** — talk to the AI tutor (optionally produce a follow-up practice quiz).
+* **Documents** — upload PDF/TXT/MD notes that lessons can draw on (RAG).
 * **Quiz** — answer the latest generated quiz and get a graded evaluation.
-* **Dashboard** — progress charts, weak concepts, memory and recommendations.
-* **Documents** — upload PDF/TXT/MD notes and search them during lessons (RAG).
+* **Progress** — score history, weak concepts, memory and recommendations.
 
 Run with ``python -m streamlit run frontend/app.py`` from the project root.
 """
 
 from __future__ import annotations
 
+import logging
+import re
+import time
+from datetime import datetime
+from html import escape
 from typing import Any
 
+import httpx
 import pandas as pd
 import plotly.express as px
 import streamlit as st
 
+from config.settings import get_settings
 from frontend.api_client import EduAgentClient, EduAgentClientError
+from frontend.styles import CSS
+
+logger = logging.getLogger(__name__)
+
+GRAPHITE = "#18181B"
+HEALTH_TIMEOUT_SECONDS = 4.0
+SECTIONS = {
+    "Chat": "Ask questions, get lessons",
+    "Documents": "Add notes for the tutor to use",
+    "Quiz": "Practise and get graded",
+    "Progress": "Scores and next steps",
+}
+EXAMPLE_PROMPTS = (
+    "Teach me about fractions",
+    "Explain photosynthesis with an analogy",
+    "How do I solve a linear equation?",
+)
 
 # --------------------------------------------------------------------------- #
 # Session state + client
 # --------------------------------------------------------------------------- #
 
 
+def _api_base_url() -> str:
+    # On Windows "localhost" tries IPv6 first, which adds about two seconds to
+    # every new connection because the API listens on IPv4 only.
+    return get_settings().frontend.api_base_url.replace("//localhost", "//127.0.0.1")
+
+
 def get_client() -> EduAgentClient:
     if "client" not in st.session_state:
-        st.session_state.client = EduAgentClient()
+        st.session_state.client = EduAgentClient(base_url=_api_base_url())
     return st.session_state.client
 
 
@@ -43,335 +73,712 @@ def set_quiz_in_state(quiz: dict | None) -> None:
 
 def init_state() -> None:
     st.session_state.setdefault("student_id", "student-1")
+    st.session_state.setdefault("section", "Chat")
     st.session_state.setdefault("chat_history", [])
+    st.session_state.setdefault("pending", None)
     st.session_state.setdefault("active_quiz", None)
     st.session_state.setdefault("active_quiz_id", None)
     st.session_state.setdefault("last_evaluation", None)
+    st.session_state.setdefault("upload_results", [])
+    # Streamlit drops a widget's value while it is off screen; re-assigning it
+    # keeps the quiz toggle set when the user visits another section.
+    st.session_state["with_quiz"] = st.session_state.get("with_quiz", False)
+
+
+def close_quiz() -> None:
+    st.session_state["active_quiz"] = None
+    st.session_state["active_quiz_id"] = None
+    st.session_state["last_evaluation"] = None
+
+
+def reset_session() -> None:
+    """Clear this browser session. Progress saved by the API is untouched."""
+    st.session_state["chat_history"] = []
+    st.session_state["pending"] = None
+    st.session_state["upload_results"] = []
+    close_quiz()
+
+
+def new_chat() -> None:
+    reset_session()
+    st.session_state["section"] = "Chat"
+
+
+def open_quiz(quiz: dict) -> None:
+    if st.session_state.get("active_quiz_id") != quiz.get("id"):
+        st.session_state["last_evaluation"] = None
+    set_quiz_in_state(quiz)
+    st.session_state["section"] = "Quiz"
+
+
+def queue_message(message: str, with_quiz: bool) -> None:
+    """Show the user's message now; the reply is fetched on the next run."""
+    st.session_state["chat_history"].append(
+        {"role": "user", "content": message, "time": _now()}
+    )
+    st.session_state["pending"] = {"message": message, "with_quiz": with_quiz}
+
+
+def retry_message(entry: dict) -> None:
+    st.session_state["chat_history"].remove(entry)
+    st.session_state["pending"] = {
+        "message": entry["message"],
+        "with_quiz": entry["with_quiz"],
+    }
+
+
+def _now() -> str:
+    return datetime.now().strftime("%H:%M")
 
 
 # --------------------------------------------------------------------------- #
-# Page: Chat
+# Backend status + friendly errors
 # --------------------------------------------------------------------------- #
 
 
-def render_chat() -> None:
-    st.subheader("💬 AI Tutor")
+def check_backend() -> dict | None:
+    """Return the health payload, or ``None`` when the API is offline."""
+    if "health_client" not in st.session_state:
+        st.session_state.health_client = EduAgentClient(
+            base_url=_api_base_url(), timeout=HEALTH_TIMEOUT_SECONDS
+        )
+    try:
+        return st.session_state.health_client.health()
+    except EduAgentClientError:
+        return None
 
-    if st.button("Clear conversation", use_container_width=False):
-        st.session_state["chat_history"] = []
+
+def mode_label(health: dict | None) -> str:
+    if health and health.get("demo_mode"):
+        return "Demo mode"
+    provider = get_settings().llm.provider.strip().lower()
+    return {"gemini": "Gemini", "openai": "OpenAI", "demo": "Demo mode"}.get(
+        provider, provider or "Unknown"
+    )
+
+
+def model_name(health: dict | None) -> str:
+    if mode_label(health) == "Demo mode":
+        return "Offline demo tutor"
+    llm = get_settings().llm
+    return llm.openai_model if mode_label(health) == "OpenAI" else llm.gemini_model
+
+
+def friendly_error(exc: Exception, *, with_quiz: bool = False) -> tuple[str, str]:
+    """Translate a client error into a ``(title, guidance)`` pair."""
+    text = str(exc)
+    lowered = text.lower()
+    if isinstance(exc.__cause__, httpx.TimeoutException) or "timed out" in lowered:
+        guidance = "The model or your connection is slow right now. Try again in a moment."
+        if with_quiz:
+            guidance = (
+                "Lessons with a practice quiz take longer to write. Try again, or "
+                "turn off the practice quiz and ask for one afterwards."
+            )
+        return "The tutor took too long to reply", guidance
+    if isinstance(exc.__cause__, httpx.HTTPError):
+        return (
+            "Can't reach the backend",
+            "Start it with `python main.py` from the project folder, then try again.",
+        )
+    if "api_key" in lowered or "api key" in lowered:
+        return (
+            "The AI provider rejected the API key",
+            "Check `GEMINI_API_KEY` in your `.env` file, then restart the backend.",
+        )
+    if "429" in text or "quota" in lowered or "resource_exhausted" in lowered:
+        return (
+            "The AI provider's usage limit was reached",
+            "Wait a minute and try again, or check the quota on your API key.",
+        )
+    status = re.match(r"API error (\d+)", text)
+    if status and status.group(1) == "404":
+        return "Not found", "Check the ID and try again."
+    if status and status.group(1) == "422":
+        return "That request wasn't accepted", "Shorten or rephrase it and try again."
+    return "The tutor couldn't finish that request", "Try again in a moment."
+
+
+def show_error(exc: Exception, *, with_quiz: bool = False) -> None:
+    title, guidance = friendly_error(exc, with_quiz=with_quiz)
+    _error_banner(title, guidance, str(exc))
+
+
+def _error_banner(title: str, guidance: str, detail: str) -> None:
+    st.error(f"**{title}**  \n{guidance}")
+    with st.expander("Technical details"):
+        st.code(detail, language=None, wrap_lines=True)
+
+
+# --------------------------------------------------------------------------- #
+# Section: Chat
+# --------------------------------------------------------------------------- #
+
+
+def render_chat(online: bool) -> None:
+    title, toggle = st.columns([3, 2], vertical_alignment="center")
+    title.header("Chat", anchor=False)
+    with_quiz = toggle.toggle(
+        "Practice quiz (+quiz)",
+        key="with_quiz",
+        help="Adds an 8-question quiz to the lesson. Replies can take a minute or more.",
+    )
+
+    history = st.session_state["chat_history"]
+    # A fixed slot, so the welcome card is removed as soon as a message is sent.
+    welcome = st.empty()
+    if not history:
+        with welcome:
+            _render_empty_chat(online, with_quiz)
+    for index, entry in enumerate(history):
+        if entry["role"] == "user":
+            _render_user_card(index, entry)
+        elif entry["role"] == "error":
+            _error_banner(entry["title"], entry["guidance"], entry["detail"])
+            if index == len(history) - 1:
+                st.button(
+                    "Try again",
+                    key=f"retry_{index}",
+                    on_click=retry_message,
+                    args=(entry,),
+                    disabled=not online,
+                )
+        else:
+            _render_tutor_card(index, entry)
+
+    if pending := st.session_state["pending"]:
+        st.session_state["pending"] = None
+        _send_chat_message(pending["message"], pending["with_quiz"])
         st.rerun()
 
-    for entry in st.session_state["chat_history"]:
-        if entry["role"] == "user":
-            with st.chat_message("user"):
-                st.write(entry["content"])
-        else:
-            with st.chat_message("assistant"):
-                st.markdown(entry["content"])
 
-    with st.form("chat_form", clear_on_submit=True):
-        cols = st.columns([6, 1])
-        message = cols[0].text_input(
-            "Your message", label_visibility="collapsed", placeholder="Teach me about fractions…"
+def render_chat_input(online: bool) -> None:
+    """Message box below the conversation.
+
+    Called inside the workspace column on purpose: a page-level ``chat_input``
+    makes Streamlit jump to the bottom, past the start of a long lesson.
+    """
+    message = st.chat_input(
+        "Ask the tutor anything" if online else "The backend is offline",
+        disabled=not online,
+        max_chars=8000,
+    )
+    if message and message.strip():
+        queue_message(message.strip(), st.session_state.get("with_quiz", False))
+        st.rerun()
+
+
+def _render_empty_chat(online: bool, with_quiz: bool) -> None:
+    with st.container(key="card_welcome"):
+        st.subheader("What would you like to learn?", anchor=False)
+        st.caption(
+            "Ask for a lesson on any topic. To use notes you've added under "
+            "Documents, start with “According to my notes”."
         )
-        with_quiz = cols[1].checkbox("+quiz")
-        submitted = st.form_submit_button("Send")
+        for prompt in EXAMPLE_PROMPTS:
+            st.button(
+                prompt,
+                key=f"example_{prompt}",
+                on_click=queue_message,
+                args=(prompt, with_quiz),
+                disabled=not online,
+            )
 
-    if submitted and message.strip():
-        _send_chat_message(message.strip(), with_quiz)
+
+def _render_user_card(index: int, entry: dict) -> None:
+    with st.container(key=f"turn_user_{index}"):
+        st.html(
+            f'<div class="ea-meta"><b>You</b><span>{entry["time"]}</span></div>'
+            f'<div class="ea-usertext">{escape(entry["content"])}</div>'
+        )
+
+
+def _render_tutor_card(index: int, entry: dict) -> None:
+    raw = entry["raw"]
+    with st.container(key=f"turn_tutor_{index}"):
+        st.html(
+            '<div class="ea-meta"><b>EduAgent</b>'
+            f'<span>{entry["time"]} · {entry["elapsed"]:.0f}s</span></div>'
+        )
+        st.markdown(entry["content"])
+
+        if recommendation := raw.get("recommendations"):
+            st.html(
+                '<div class="ea-next"><b>Up next: '
+                f'{escape(str(recommendation.get("next_topic", "")))}</b>'
+                f'<p>{escape(str(recommendation.get("rationale", "")))}</p></div>'
+            )
+
+        if sources := raw.get("rag_sources"):
+            chips = "".join(f'<span class="ea-chip">{escape(str(s))}</span>' for s in sources)
+            st.html(f'<div class="ea-chips">Sources {chips}</div>')
+        else:
+            st.html('<div class="ea-chips">No uploaded notes were used for this reply</div>')
+
+        if quiz := raw.get("quiz"):
+            st.button(
+                f"Open practice quiz ({len(quiz.get('questions') or [])} questions)",
+                key=f"open_quiz_{index}",
+                type="primary",
+                on_click=open_quiz,
+                args=(quiz,),
+            )
+
+        with st.expander("Debug / Raw response"):
+            st.caption("Full API response. Includes quiz answers.")
+            st.json(raw, expanded=1)
 
 
 def _send_chat_message(message: str, with_quiz: bool) -> None:
-    st.session_state["chat_history"].append(
-        {"role": "user", "content": message}
+    label = (
+        "Writing your lesson and quiz. This can take a minute or more."
+        if with_quiz
+        else "Writing your lesson. This usually takes under a minute."
     )
+    started = time.monotonic()
+    history = st.session_state["chat_history"]
     try:
-        with st.spinner("The tutor is thinking…"):
+        with st.spinner(label, show_time=True):
             result = get_client().chat(student_id(), message, with_quiz=with_quiz)
     except EduAgentClientError as exc:
-        st.error(str(exc))
+        logger.warning("Chat request failed: %s", exc)
+        title, guidance = friendly_error(exc, with_quiz=with_quiz)
+        history.append(
+            {
+                "role": "error",
+                "title": title,
+                "guidance": guidance,
+                "detail": str(exc),
+                "message": message,
+                "with_quiz": with_quiz,
+            }
+        )
         return
 
-    # Append all assistant messages from the graph in order.
-    for msg in result.get("messages") or []:
-        if msg.get("role") == "assistant" and msg.get("content"):
-            st.session_state["chat_history"].append(
-                {"role": "assistant", "content": msg["content"]}
-            )
-
-    # If a quiz was produced, stage it for the Quiz page.
-    quiz = result.get("quiz")
-    if quiz:
+    history.append(
+        {
+            "role": "assistant",
+            "content": _reply_text(result),
+            "time": _now(),
+            "elapsed": time.monotonic() - started,
+            "raw": result,
+        }
+    )
+    if quiz := result.get("quiz"):
+        st.session_state["last_evaluation"] = None
         set_quiz_in_state(quiz)
-        st.success(f"Quiz ready ({len(quiz.get('questions', []))} questions) — open the Quiz tab to answer it.")
 
-    st.session_state.setdefault("last_result", result)
-    st.rerun()
+
+def _reply_text(result: dict) -> str:
+    """Join the graph's replies, minus parts the card shows in its own way."""
+    shown_elsewhere = {
+        node
+        for node, field in (("quiz", "quiz"), ("recommendation", "recommendations"))
+        if result.get(field)
+    }
+    parts = [
+        msg["content"]
+        for msg in result.get("messages") or []
+        if msg.get("role") == "assistant"
+        and msg.get("content")
+        and msg.get("node") not in shown_elsewhere
+    ]
+    if parts:
+        return "\n\n".join(parts)
+    if result.get("quiz"):
+        return "Your practice quiz is ready."
+    return "The tutor had nothing to add. Try rephrasing your question."
 
 
 # --------------------------------------------------------------------------- #
-# Page: Quiz
+# Section: Quiz
 # --------------------------------------------------------------------------- #
 
 
 def render_quiz() -> None:
-    st.subheader("📝 Practice Quiz")
-
     quiz = st.session_state.get("active_quiz")
     if quiz is None:
-        st.info(
-            "No quiz yet. Ask the tutor to teach a topic with the **+quiz** "
-            "checkbox enabled, or load a quiz id below."
-        )
-        quiz_id = st.text_input("Load a quiz by id")
-        if st.button("Load quiz") and quiz_id.strip():
-            try:
-                quiz = get_client().get_quiz(quiz_id.strip())
-                set_quiz_in_state(quiz)
-                st.rerun()
-            except EduAgentClientError as exc:
-                st.error(str(exc))
+        _render_quiz_loader()
         return
 
-    st.markdown(f"### {quiz.get('topic')}  ·  {quiz.get('difficulty')}")
+    title, action = st.columns([4, 1], vertical_alignment="center")
+    title.header(f"Quiz: {quiz.get('topic')}", anchor=False)
+    action.button("Close quiz", on_click=close_quiz)
+
     questions: list[dict] = quiz.get("questions") or []
-    st.caption(f"{len(questions)} questions — answer them below, then submit for grading.")
+    st.caption(f"{len(questions)} questions, {quiz.get('difficulty')} level")
+
+    if result := st.session_state.get("last_evaluation"):
+        _render_evaluation(result)
 
     answers: dict[str, Any] = {}
-
     with st.form("quiz_answers"):
         for idx, question in enumerate(questions, start=1):
-            qtype = question.get("type")
-            st.markdown(f"**Q{idx}.** {question.get('question')}")
-            if qtype == "mcq":
-                options = question.get("options") or []
-                answer = st.radio(
-                    "Select one",
-                    options,
-                    key=f"quiz_q_{question['id']}",
-                    label_visibility="collapsed",
-                )
-                answers[question["id"]] = answer
-            else:
-                hint = {
-                    "numerical": "Enter a numeric answer",
-                    "subjective": "Answer in your own words",
-                }.get(qtype, "Your answer")
-                answer = st.text_area(
-                    hint, key=f"quiz_q_{question['id']}", height=90 if qtype == "subjective" else 60
-                )
-                answers[question["id"]] = answer or ""
-
+            answers[question["id"]] = _render_question(idx, question)
         submitted = st.form_submit_button("Submit answers", type="primary")
 
     if submitted:
-        payload = [
-            {"question_id": qid, "answer": ans} for qid, ans in answers.items()
-        ]
+        _submit_quiz(quiz, answers)
+
+
+def _render_quiz_loader() -> None:
+    st.header("Quiz", anchor=False)
+    st.info(
+        "No quiz open. In Chat, turn on **Practice quiz** and ask about "
+        "a topic, or open an earlier quiz by its ID."
+    )
+    with st.form("load_quiz"):
+        quiz_id = st.text_input("Quiz ID", placeholder="quiz_...")
+        submitted = st.form_submit_button("Open quiz")
+    if submitted and quiz_id.strip():
         try:
-            with st.spinner("Grading…"):
-                result = get_client().submit_quiz(student_id(), quiz.get("id"), payload)
+            quiz = get_client().get_quiz(quiz_id.strip())
         except EduAgentClientError as exc:
-            st.error(str(exc))
+            show_error(exc)
             return
-        st.session_state["last_evaluation"] = result
-        _render_evaluation(result)
+        set_quiz_in_state(quiz)
+        st.rerun()
+
+
+def _render_question(idx: int, question: dict) -> str:
+    st.markdown(f"**{idx}.** {question.get('question')}")
+    key = f"quiz_q_{question['id']}"
+    qtype = question.get("type")
+    if qtype == "mcq":
+        answer = st.radio(
+            f"Answer to question {idx}",
+            question.get("options") or [],
+            index=None,
+            key=key,
+            label_visibility="collapsed",
+        )
+    elif qtype == "numerical":
+        answer = st.text_input("Enter a number", key=key)
+    else:
+        answer = st.text_area("Answer in your own words", key=key, height=100)
+    return answer or ""
+
+
+def _submit_quiz(quiz: dict, answers: dict[str, Any]) -> None:
+    unanswered = [str(i) for i, a in enumerate(answers.values(), start=1) if not a.strip()]
+    if unanswered:
+        st.warning(f"Answer every question before submitting. Missing: {', '.join(unanswered)}.")
+        return
+    payload = [{"question_id": qid, "answer": ans} for qid, ans in answers.items()]
+    try:
+        with st.spinner("Grading your answers", show_time=True):
+            result = get_client().submit_quiz(student_id(), quiz.get("id"), payload)
+    except EduAgentClientError as exc:
+        show_error(exc)
+        return
+    st.session_state["last_evaluation"] = result
+    st.session_state["scroll_to_top"] = True
+    st.rerun()
 
 
 def _render_evaluation(result: dict) -> None:
     evaluation = result.get("evaluation") or {}
     if not evaluation:
-        st.warning("No evaluation was returned.")
+        st.warning("The quiz couldn't be graded. Submit your answers again.")
         return
     percent = evaluation.get("percent", 0)
-    st.markdown(f"## Result: **{percent:.1f}%**")
-    st.progress(min(percent / 100.0, 1.0))
-    st.markdown(f"Score: **{evaluation.get('score')}** / **{evaluation.get('max_score')}**")
-    st.write(evaluation.get("feedback", ""))
-
-    weak = evaluation.get("weak_concepts") or []
-    if weak:
-        st.markdown("**Weak areas:** " + ", ".join(weak))
-    if evaluation.get("next_lesson"):
-        st.markdown(f"**Next lesson:** {evaluation.get('next_lesson')}")
-
-    rec = result.get("recommendations")
-    if rec:
-        st.markdown("### Recommended next step")
-        st.markdown(f"**{rec.get('next_topic')}**")
-        st.write(rec.get("rationale", ""))
-        for item in rec.get("daily_plan") or []:
-            st.markdown(f"- {item}")
-
-    st.success("Evaluation saved. Open the Dashboard tab to see your progress.")
+    with st.container(key="card_result"):
+        st.subheader(f"Result: {percent:.0f}%", anchor=False)
+        st.progress(min(percent / 100.0, 1.0))
+        st.caption(
+            f"{evaluation.get('score')} of {evaluation.get('max_score')} points. "
+            "Saved to Progress."
+        )
+        st.write(evaluation.get("feedback", ""))
+        if weak := evaluation.get("weak_concepts"):
+            st.markdown("**Worth reviewing:** " + ", ".join(weak))
+        if evaluation.get("next_lesson"):
+            st.markdown(f"**Next lesson:** {evaluation.get('next_lesson')}")
+        if rec := result.get("recommendations"):
+            st.markdown(f"**Up next:** {rec.get('next_topic')}")
+            st.write(rec.get("rationale", ""))
+            for item in rec.get("daily_plan") or []:
+                st.markdown(f"- {item}")
 
 
 # --------------------------------------------------------------------------- #
-# Page: Dashboard
+# Section: Progress
 # --------------------------------------------------------------------------- #
 
 
 def render_dashboard() -> None:
-    st.subheader("📊 Learning Dashboard")
+    st.header("Progress", anchor=False)
     try:
         data = get_client().get_dashboard(student_id())
     except EduAgentClientError as exc:
-        st.error(str(exc))
+        show_error(exc)
         return
 
-    col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Name", data.get("name", "Learner"))
-    col2.metric("Level", data.get("level", "—"))
-    col3.metric("Quiz attempts", data.get("total_attempts", 0))
-    col4.metric("Documents", data.get("total_documents", 0))
+    cols = st.columns(4)
+    cols[0].metric("Name", data.get("name", "Learner"))
+    cols[1].metric("Level", str(data.get("level", "—")).capitalize())
+    cols[2].metric("Quizzes taken", data.get("total_attempts", 0))
+    cols[3].metric("Documents", data.get("total_documents", 0))
 
-    scores = data.get("quiz_scores") or []
-    history = data.get("attempt_history") or []
-
-    if history:
-        st.markdown("### Score history")
-        frame = pd.DataFrame(history)
-        fig = px.line(
-            frame,
-            x="created_at",
-            y="percent",
-            markers=True,
-            labels={"created_at": "Attempt", "percent": "Score %"},
-        )
-        st.plotly_chart(fig, use_container_width=True)
-    elif scores:
-        st.caption("No attempt history yet — take a quiz to start the chart.")
+    with st.container(key="card_history"):
+        st.subheader("Score history", anchor=False)
+        if history := data.get("attempt_history"):
+            fig = px.line(
+                pd.DataFrame(history),
+                x="created_at",
+                y="percent",
+                markers=True,
+                labels={"created_at": "", "percent": "Score (%)"},
+                color_discrete_sequence=[GRAPHITE],
+            )
+            fig.update_yaxes(range=[0, 105])
+            fig.update_layout(
+                height=280,
+                margin={"l": 0, "r": 0, "t": 10, "b": 0},
+                paper_bgcolor="rgba(0,0,0,0)",
+                plot_bgcolor="rgba(0,0,0,0)",
+            )
+            st.plotly_chart(fig)
+        else:
+            st.caption("Take a quiz to start the chart.")
 
     left, right = st.columns(2)
-    with left:
-        st.markdown("### Weak concepts")
-        weak = data.get("weak_concepts") or []
-        if weak:
-            for concept in weak:
-                st.markdown(f"- ⚠️ {concept}")
-        else:
-            st.caption("None identified yet.")
-    with right:
-        st.markdown("### Topics learned")
-        topics = data.get("topics_learned") or []
-        if topics:
-            st.write(", ".join(topics))
-        else:
-            st.caption("No topics recorded yet.")
+    with left, st.container(key="card_review"):
+        st.subheader("Worth reviewing", anchor=False)
+        _bullets(data.get("weak_concepts"), "Nothing flagged yet.")
+    with right, st.container(key="card_topics"):
+        st.subheader("Topics covered", anchor=False)
+        _bullets(data.get("topics_learned"), "No topics yet.")
 
-    memory = data.get("recent_memory_facts") or []
-    if memory:
-        st.markdown("### Recent memory")
-        for fact in memory[-5:]:
-            st.markdown(f"- *({fact.get('type')})* {fact.get('content')}")
+    if rec := data.get("latest_recommendation"):
+        with st.container(key="card_next"):
+            st.subheader("Up next", anchor=False)
+            st.markdown(f"**{rec.get('next_topic')}**  \n{rec.get('rationale', '')}")
 
-    rec = data.get("latest_recommendation")
-    if rec:
-        st.markdown("### Latest recommendation")
-        st.markdown(f"**{rec.get('next_topic')}** — {rec.get('rationale', '')}")
+    if memory := data.get("recent_memory_facts"):
+        with st.expander("What the tutor remembers"):
+            _bullets([fact.get("content") for fact in memory[-5:]], "")
+
+
+def _bullets(items: list | None, empty: str) -> None:
+    if items:
+        st.markdown("\n".join(f"- {item}" for item in items))
+    else:
+        st.caption(empty)
 
 
 # --------------------------------------------------------------------------- #
-# Page: Documents
+# Section: Documents
 # --------------------------------------------------------------------------- #
 
 
 def render_documents() -> None:
-    st.subheader("📚 Study Notes (RAG)")
-    st.caption(
-        "Upload lecture notes (PDF, TXT or Markdown). The tutor will retrieve "
-        "relevant passages when you ask questions on them."
-    )
+    st.header("Documents", anchor=False)
+    st.caption("Add lecture notes, then ask about them in Chat, starting with "
+        "“According to my notes”. The reply names its sources.")
 
-    uploaded = st.file_uploader(
-        "Choose a file", type=["pdf", "txt", "md"], accept_multiple_files=True
-    )
-    if uploaded:
-        for file in uploaded:
-            try:
-                with st.spinner(f"Indexing {file.name}…"):
-                    result = get_client().upload_document(
-                        student_id(), file.name, file.getvalue()
-                    )
-                if result.get("status") == "ingested":
-                    st.success(
-                        f"✅ {file.name} — {result.get('chunk_count')} chunks indexed"
-                    )
-                else:
-                    st.error(f"{file.name}: {result.get('error', 'unknown error')}")
-            except EduAgentClientError as exc:
-                st.error(str(exc))
+    # A form uploads once per click; a bare uploader would re-send its files on
+    # every rerun of the page.
+    with st.form("upload_form", clear_on_submit=True):
+        uploaded = st.file_uploader(
+            "PDF, TXT or Markdown files", type=["pdf", "txt", "md"], accept_multiple_files=True
+        )
+        submitted = st.form_submit_button("Add to notes", type="primary")
+    if submitted and uploaded:
+        st.session_state["upload_results"] = [_upload(file) for file in uploaded]
+        st.rerun()
+    if submitted:
+        st.warning("Choose at least one file first.")
+
+    for ok, message in st.session_state["upload_results"]:
+        (st.success if ok else st.error)(message)
 
     try:
         documents = get_client().list_documents(student_id())
     except EduAgentClientError as exc:
-        st.error(str(exc))
+        show_error(exc)
         return
 
+    st.subheader("Your notes", anchor=False)
     if not documents:
-        st.info("No documents uploaded yet.")
-        return
-
-    st.markdown("### Your documents")
+        st.caption("No documents yet.")
     for doc in documents:
-        col1, col2, col3 = st.columns([4, 2, 1])
-        col1.markdown(f"**{doc.get('filename')}**")
-        col2.caption(f"{doc.get('status')} · {doc.get('chunk_count', 0)} chunks")
-        if col3.button("Delete", key=f"del_{doc.get('doc_id')}"):
-            try:
-                get_client().delete_document(doc.get("doc_id"))
-                st.rerun()
-            except EduAgentClientError as exc:
-                st.error(str(exc))
+        with st.container(key=f"card_doc_{doc.get('doc_id')}"):
+            name, status, action = st.columns([4, 2, 1], vertical_alignment="center")
+            name.text(doc.get("filename"))
+            status.caption(
+                f"{str(doc.get('status')).capitalize()}, {_passages(doc.get('chunk_count'))}"
+            )
+            if action.button("Delete", key=f"del_{doc.get('doc_id')}"):
+                _delete_document(doc)
+
+
+def _passages(count: int | None) -> str:
+    return f"{count or 0} passage" + ("" if count == 1 else "s")
+
+
+def _upload(file: Any) -> tuple[bool, str]:
+    try:
+        with st.spinner(f"Reading {file.name}"):
+            result = get_client().upload_document(student_id(), file.name, file.getvalue())
+    except EduAgentClientError as exc:
+        logger.warning("Upload failed: %s", exc)
+        title, guidance = friendly_error(exc)
+        return False, f"{file.name}: {title}. {guidance}"
+    if result.get("status") == "ingested":
+        return True, f"{file.name} added ({_passages(result.get('chunk_count'))})."
+    return False, f"{file.name} couldn't be read: {result.get('error', 'unknown error')}"
+
+
+def _delete_document(doc: dict) -> None:
+    try:
+        get_client().delete_document(doc.get("doc_id"))
+    except EduAgentClientError as exc:
+        show_error(exc)
+        return
+    st.session_state["upload_results"] = []
+    st.rerun()
 
 
 # --------------------------------------------------------------------------- #
-# Entry point
+# Page frame
 # --------------------------------------------------------------------------- #
+
+
+def _status_text(health: dict | None) -> tuple[str, str]:
+    return ("Offline", "ea-offline") if health is None else ("Online", "ea-online")
+
+
+def render_header(health: dict | None) -> None:
+    with st.container(key="topbar"):
+        brand, action = st.columns([5, 1], vertical_alignment="center")
+        port = st.get_option("server.port")
+        state, css = _status_text(health)
+        with brand:
+            st.html(
+                '<div class="ea-brand"><h1>EduAgent</h1>'
+                f'<span class="ea-pill ea-status {css}">{state}</span>'
+                f'<span class="ea-pill ea-mode">{escape(mode_label(health))} · port {port}</span>'
+                "</div>"
+            )
+        action.button(
+            "New chat",
+            key="new_chat",
+            on_click=new_chat,
+            help="Clears this conversation and any open quiz. Saved progress is kept.",
+        )
+
+
+def render_sidebar() -> str:
+    with st.sidebar:
+        section = st.radio(
+            "Go to", list(SECTIONS), captions=list(SECTIONS.values()), key="section"
+        )
+        st.divider()
+        st.text_input(
+            "Student ID",
+            key="student_id",
+            on_change=reset_session,
+            help="Each ID has its own progress. Changing it starts a new chat.",
+        )
+    return section
+
+
+def render_panel(health: dict | None) -> None:
+    history = st.session_state["chat_history"]
+    replies = [e["raw"] for e in history if e["role"] == "assistant"]
+    last = replies[-1] if replies else {}
+    quiz = st.session_state.get("active_quiz") or {}
+
+    state, css = _status_text(health)
+    status_rows = [
+        ("Backend", f'<span class="ea-status {css}">{state}</span>'),
+        ("Model", escape(model_name(health))),
+    ]
+    session_rows = [
+        ("Student", escape(student_id())),
+        ("Questions asked", str(sum(e["role"] == "user" for e in history))),
+    ]
+    context_rows = [
+        ("Topic", escape(str(last.get("topic") or "None yet"))),
+        ("Sources used", escape(", ".join(last.get("rag_sources") or []) or "None")),
+        ("Open quiz", escape(str(quiz.get("topic") or "None"))),
+    ]
+    with st.container(key="panel"):
+        for title, rows in (
+            ("Status", status_rows),
+            ("Session", session_rows),
+            ("Context", context_rows),
+        ):
+            body = "".join(f"<div><dt>{k}</dt><dd>{v}</dd></div>" for k, v in rows)
+            st.html(f'<div class="ea-panel"><h4>{title}</h4><dl>{body}</dl></div>')
+        st.button("Refresh status", help="Checks the backend again.")
+
+
+def scroll_to_top_if_needed(section: str) -> None:
+    """Start at the top after changing section or grading a quiz.
+
+    Streamlit otherwise keeps the old scroll position, part-way down the page.
+    """
+    changed = st.session_state.get("shown_section", section) != section
+    st.session_state["shown_section"] = section
+    if st.session_state.pop("scroll_to_top", False) or changed:
+        # The timestamp makes each script unique, so the browser runs it again.
+        st.html(
+            "<script>document.querySelector('[data-testid=\"stMain\"]')"
+            f"?.scrollTo(0, 0); /* {time.time()} */</script>",
+            unsafe_allow_javascript=True,
+        )
+
+
+def render_offline_notice() -> None:
+    st.error(
+        "**The backend is offline**  \n"
+        "Start it with `python main.py` from the project folder. The first start can "
+        "take a few minutes. Then select **Refresh status**."
+    )
+
+
+def render_page() -> None:
+    init_state()
+    st.html(CSS)
+    health = check_backend()
+    online = health is not None
+
+    section = render_sidebar()
+    render_header(health)
+    with st.container(key="layout"):
+        workspace, side = st.columns([7, 3], gap="large")
+    # The panel goes first so it stays visible while a reply is being written.
+    with side:
+        render_panel(health)
+    with workspace:
+        if not online:
+            render_offline_notice()
+        if section == "Chat":
+            render_chat(online)
+            render_chat_input(online)
+        elif online and section == "Documents":
+            render_documents()
+        elif online and section == "Quiz":
+            render_quiz()
+        elif online:
+            render_dashboard()
+    scroll_to_top_if_needed(section)
 
 
 def main() -> None:
     st.set_page_config(
-        page_title="EduAgent",
-        page_icon="🎓",
-        layout="wide",
-        initial_sidebar_state="expanded",
+        page_title="EduAgent", layout="wide", initial_sidebar_state="expanded"
     )
-    init_state()
-
-    st.title("🎓 EduAgent — AI Personal Tutor")
-
-    with st.sidebar:
-        st.header("Session")
-        st.text_input(
-            "Student ID",
-            value=st.session_state.get("student_id", "student-1"),
-            key="student_id",
+    try:
+        render_page()
+    except Exception:
+        logger.exception("Unhandled error while rendering the dashboard")
+        st.error(
+            "**Something went wrong on this page**  \n"
+            "Reload to continue. Details are in the frontend's terminal window."
         )
-        try:
-            health = get_client().health()
-            demo = health.get("demo_mode", False)
-            st.caption(
-                f"API: {health.get('status', 'unknown')}"
-                + (" · demo mode" if demo else "")
-            )
-        except EduAgentClientError:
-            st.caption("API: unreachable — is the backend running?")
-
-        st.divider()
-        page = st.radio(
-            "Navigate",
-            ["Chat", "Quiz", "Dashboard", "Documents"],
-        )
-
-    if page == "Chat":
-        render_chat()
-    elif page == "Quiz":
-        render_quiz()
-    elif page == "Dashboard":
-        render_dashboard()
-    else:
-        render_documents()
 
 
 if __name__ == "__main__":
