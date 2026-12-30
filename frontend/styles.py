@@ -30,7 +30,8 @@ CSS = """
 [data-testid="stHeader"] { background: transparent; pointer-events: none; }
 [data-testid="stHeader"] button { pointer-events: auto; color: var(--ea-chrome-text); }
 [data-testid="stHeader"] button svg, [data-testid="stHeader"] button span { color: var(--ea-chrome-text); }
-[data-testid="stStatusWidget"] { display: none; }
+/* Streamlit Cloud's "Fork" buttons would cover the New chat button. */
+[data-testid="stStatusWidget"], [data-testid="stToolbarActions"] { display: none; }
 
 /* Sticky top bar. The shadow and clip-path stretch it across the page. */
 [data-testid="stLayoutWrapper"]:has(> .st-key-topbar) { position: sticky; top: 0; z-index: 100; margin-bottom: .75rem; }

@@ -27,6 +27,7 @@ import httpx
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+from streamlit.errors import StreamlitSecretNotFoundError
 
 # A bare ``streamlit run`` (as on Streamlit Cloud) puts only this file's folder
 # on the import path, so add the project root, or its EduAgent subfolder when
@@ -67,10 +68,28 @@ EXAMPLE_PROMPTS = (
 # --------------------------------------------------------------------------- #
 
 
+def _api_url_from_secrets() -> str:
+    """Find ``FRONTEND_API_BASE_URL`` in Streamlit's secrets, if there are any.
+
+    Streamlit only turns top-level secrets into environment variables, so one
+    saved under a ``[section]`` would otherwise be ignored without a word.
+    """
+    try:
+        secrets = st.secrets.to_dict()
+    except StreamlitSecretNotFoundError:
+        return ""
+    sections = [secrets, *(value for value in secrets.values() if isinstance(value, dict))]
+    for section in sections:
+        if url := str(section.get("FRONTEND_API_BASE_URL") or "").strip():
+            return url
+    return ""
+
+
 def _api_base_url() -> str:
     # On Windows "localhost" tries IPv6 first, which adds about two seconds to
     # every new connection because the API listens on IPv4 only.
-    return get_settings().frontend.api_base_url.replace("//localhost", "//127.0.0.1")
+    url = _api_url_from_secrets() or get_settings().frontend.api_base_url
+    return url.replace("//localhost", "//127.0.0.1")
 
 
 def _is_local_api() -> bool:
@@ -203,10 +222,12 @@ def model_name(health: dict | None) -> str:
 
 
 def offline_guidance() -> str:
+    if not _is_local_api():
+        return "It may still be waking up, which can take a minute or two."
     if ON_STREAMLIT_CLOUD:
         return (
-            "This hosted page needs a separately running EduAgent backend. Set "
-            "`FRONTEND_API_BASE_URL` in the app's secrets to that backend's public address."
+            "`FRONTEND_API_BASE_URL` isn't set in this app's secrets. Add it with the "
+            "backend's public address, save, and reboot the app."
         )
     return (
         "Start it with `python main.py` from the project folder. The first start can "

@@ -254,3 +254,28 @@ def test_remote_backend_loading_page_is_not_online(app, monkeypatch):
     _assert_healthy(app)
     assert not answers
     assert "Online" in _html(app)
+
+
+@pytest.mark.parametrize("section", [None, "general"])
+def test_backend_address_from_streamlit_secrets(app, monkeypatch, section):
+    seen = []
+    monkeypatch.setattr(
+        FakeClient, "__init__", lambda self, base_url=None, timeout=0: seen.append(base_url)
+    )
+    secret = {"FRONTEND_API_BASE_URL": "https://api.example.test"}
+    for key, value in ({section: secret} if section else secret).items():
+        app.secrets[key] = value
+    app.run()
+    _assert_healthy(app)
+    assert set(seen) == {"https://api.example.test"}
+
+
+def test_unreachable_hosted_backend_does_not_blame_the_setting(app, monkeypatch):
+    monkeypatch.setattr(FakeClient, "online", False)
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    ticks = iter(range(0, 100_000, 60))
+    monkeypatch.setattr("time.monotonic", lambda: next(ticks))
+    app.secrets["FRONTEND_API_BASE_URL"] = "https://api.example.test"
+    app.run()
+    assert "waking up" in app.error[0].value
+    assert "FRONTEND_API_BASE_URL" not in app.error[0].value
